@@ -11,3 +11,12 @@ identical data and raises `ValueError` if an existing action ID is reused with
 different data. URL normalization removes `utm_*` query parameters and fragments.
 
 Run the tests with `python -m unittest discover -s tests`.
+
+`collector.py` discovers an authorized Tavily connector through the Sprites 2
+gateway and runs five basic searches. It records new URLs in `items_seen`, so
+later runs return only unseen results. Tavily requests are counted by UTC day in
+`tavily_daily_credits`; set `TAVILY_DAILY_CREDIT_LIMIT` to change the default
+limit of 5 credits. Each basic search attempt, including retries, reserves one
+credit before sending the request. Failed queries are retried up to three times
+with 1, 2, and 4 second delays, recorded in `errors`, and followed by the next
+query.
