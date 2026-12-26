@@ -1,9 +1,11 @@
 from contextlib import closing
+from contextlib import redirect_stdout
+from io import StringIO
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import collector
 
@@ -118,6 +120,69 @@ class CollectorTests(unittest.TestCase):
                 "SELECT componente, mensaje FROM errors"
             ).fetchone()
         self.assertEqual(row, ("collector.tavily.query_1", "temporary gateway failure"))
+
+    def test_cli_summary_contains_results_duplicates_credits_and_errors(self):
+        summary = collector.CollectionSummary(
+            credit_limit=15,
+            new_items=[
+                {
+                    "title": "Youth Hackathon",
+                    "url": "https://example.org/hackathon",
+                }
+            ],
+            duplicates_omitted=3,
+            queries_attempted=5,
+            queries_succeeded=4,
+            queries_failed=1,
+            credits_used_today=7,
+            errors=[("collector.tavily.query_2", "temporary failure")],
+        )
+        output = StringIO()
+
+        with patch(
+            "collector.collect_report",
+            return_value=summary,
+        ), redirect_stdout(output):
+            exit_code = collector.main()
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Youth Hackathon", output.getvalue())
+        self.assertIn("https://example.org/hackathon", output.getvalue())
+        self.assertIn("Duplicados omitidos: 3", output.getvalue())
+        self.assertIn("Créditos usados hoy: 7/15", output.getvalue())
+        self.assertIn("Errores registrados en esta ejecución: 1", output.getvalue())
+        self.assertIn("temporary failure", output.getvalue())
+
+    def test_cli_returns_nonzero_when_tavily_is_not_connected(self):
+        summary = collector.CollectionSummary(
+            credit_limit=5,
+            connector_connected=False,
+            errors=[("collector.tavily.connector", "not connected")],
+        )
+        output = StringIO()
+
+        with patch(
+            "collector.collect_report",
+            return_value=summary,
+        ), redirect_stdout(output):
+            exit_code = collector.main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("Conector Tavily: no conectado", output.getvalue())
+
+    def test_cli_returns_nonzero_when_all_attempted_queries_fail(self):
+        summary = collector.CollectionSummary(
+            credit_limit=15,
+            queries_attempted=len(collector.QUERIES),
+            queries_failed=len(collector.QUERIES),
+        )
+
+        output = StringIO()
+        with patch("collector.collect_report", return_value=summary), redirect_stdout(
+            output
+        ):
+            self.assertEqual(collector.main(), 1)
+        self.assertIn("5 fallidas", output.getvalue())
 
 
 if __name__ == "__main__":

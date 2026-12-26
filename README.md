@@ -20,3 +20,13 @@ limit of 5 credits. Each basic search attempt, including retries, reserves one
 credit before sending the request. Failed queries are retried up to three times
 with 1, 2, and 4 second delays, recorded in `errors`, and followed by the next
 query.
+
+Run it from inside the Sprite with:
+
+```sh
+TAVILY_DAILY_CREDIT_LIMIT=15 python3 collector.py
+```
+
+The command prints new results, omitted duplicates, today's credit use, and
+errors recorded during that run. It exits non-zero if Tavily is not connected
+or if every attempted search query fails.
