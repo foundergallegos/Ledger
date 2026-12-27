@@ -10,6 +10,20 @@ already stored. `registrar_accion()` returns `False` for a repeated action with
 identical data and raises `ValueError` if an existing action ID is reused with
 different data. URL normalization removes `utm_*` query parameters and fragments.
 
+Actions can be run through `ledger.ejecutar_accion()`: it stores a SHA-256 hash
+and non-sensitive metadata in `actions` with status `pendiente` before invoking
+the callback, then marks successful actions `completada` with `completed_at`.
+The raw payload is never persisted or included in action error messages.
+`ledger.recuperar_acciones_pendientes()` changes crash-left pending actions to
+`requiere_revision`; it never replays them. The collector runs recovery at
+startup and displays recovered actions in its summary.
+
+`items_seen` remains the initial seen-item index. `item_observations` stores
+subsequent content-hash observations, while `opportunity_state` stores the
+current hash and status separately. When a known URL's non-empty content hash
+changes, its state becomes `requiere_revision` and the observation is recorded;
+it is not returned as a new opportunity.
+
 Run the tests with `python -m unittest discover -s tests`.
 
 `collector.py` discovers an authorized Tavily connector through the Sprites 2

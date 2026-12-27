@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,8 @@ class CollectionSummary:
     credits_used_today: int = 0
     connector_connected: bool = True
     errors: list[tuple[str, str]] = field(default_factory=list)
+    action_reviews: list[dict] = field(default_factory=list)
+    opportunity_reviews: list[dict] = field(default_factory=list)
 
 
 class _DailyCreditLimitReached(Exception):
@@ -229,6 +232,8 @@ def collect_report(
     """Collect new opportunities and return run statistics for the CLI."""
     daily_limit = _daily_credit_limit(daily_credit_limit)
     summary = CollectionSummary(credit_limit=daily_limit)
+    summary.action_reviews = ledger.recuperar_acciones_pendientes(db_path)
+    summary.opportunity_reviews = ledger.oportunidades_requieren_revision(db_path)
     try:
         search_url = _discover_search_url(request_json)
     except Exception as exc:
@@ -240,6 +245,7 @@ def collect_report(
             db_path,
         )
         summary.credits_used_today = _credits_used_today(db_path)
+        summary.opportunity_reviews = ledger.oportunidades_requieren_revision(db_path)
         return summary
 
     for query_number, query in enumerate(QUERIES, start=1):
@@ -265,13 +271,30 @@ def collect_report(
                     raise ValueError(
                         f"Resultado sin URL o título en la consulta {query_number}"
                     )
-                if ledger.ya_visto(url, db_path=db_path):
+                content = item.get("content")
+                if content is not None and not isinstance(content, str):
+                    raise ValueError(
+                        f"Contenido inválido en la consulta {query_number}"
+                    )
+                content_hash = (
+                    hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    if content is not None
+                    else None
+                )
+                observation = ledger.registrar_observacion(
+                    url,
+                    content_hash,
+                    title,
+                    db_path,
+                )
+                if observation == "duplicada":
                     summary.duplicates_omitted += 1
-                    continue
-                if ledger.registrar_visto(url, None, title, db_path):
+                elif observation == "requiere_revision":
+                    summary.duplicates_omitted += 1
+                elif observation == "nueva":
                     summary.new_items.append(item)
                 else:
-                    summary.duplicates_omitted += 1
+                    raise ValueError("Estado de observación desconocido")
             summary.queries_succeeded += 1
         except _DailyCreditLimitReached as exc:
             if exc.last_error is not None:
@@ -286,6 +309,7 @@ def collect_report(
             continue
 
     summary.credits_used_today = _credits_used_today(db_path)
+    summary.opportunity_reviews = ledger.oportunidades_requieren_revision(db_path)
     return summary
 
 
@@ -323,6 +347,8 @@ def format_summary(summary: CollectionSummary) -> str:
                 f"{summary.credits_used_today}/{summary.credit_limit}"
             ),
             f"Errores registrados en esta ejecución: {len(summary.errors)}",
+            f"Acciones que requieren revisión: {len(summary.action_reviews)}",
+            f"Oportunidades que requieren revisión: {len(summary.opportunity_reviews)}",
             (
                 f"Consultas: {summary.queries_succeeded} exitosas, "
                 f"{summary.queries_failed} fallidas "
@@ -334,6 +360,14 @@ def format_summary(summary: CollectionSummary) -> str:
         lines.extend(
             f"- {component}: {message}" for component, message in summary.errors
         )
+    for action in summary.action_reviews:
+        lines.append(
+            f"- Acción {action['action_id']} ({action['tipo']})"
+            f" oportunidad={action['oportunidad_id'] or '-'}"
+            f" destinatario={action['destinatario_enmascarado'] or '-'}"
+        )
+    for opportunity in summary.opportunity_reviews:
+        lines.append(f"- {opportunity['titulo']}: {opportunity['url']}")
     return "\n".join(lines)
 
 

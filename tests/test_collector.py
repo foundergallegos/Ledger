@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import collector
+import ledger
 
 
 class CollectorTests(unittest.TestCase):
@@ -136,6 +137,20 @@ class CollectorTests(unittest.TestCase):
             queries_failed=1,
             credits_used_today=7,
             errors=[("collector.tavily.query_2", "temporary failure")],
+            action_reviews=[
+                {
+                    "action_id": "recover-me",
+                    "tipo": "discord_notice",
+                    "oportunidad_id": "opp-1",
+                    "destinatario_enmascarado": "***.org",
+                }
+            ],
+            opportunity_reviews=[
+                {
+                    "titulo": "Updated opportunity",
+                    "url": "https://example.org/updated",
+                }
+            ],
         )
         output = StringIO()
 
@@ -151,6 +166,10 @@ class CollectorTests(unittest.TestCase):
         self.assertIn("Duplicados omitidos: 3", output.getvalue())
         self.assertIn("Créditos usados hoy: 7/15", output.getvalue())
         self.assertIn("Errores registrados en esta ejecución: 1", output.getvalue())
+        self.assertIn("Acciones que requieren revisión: 1", output.getvalue())
+        self.assertIn("Acción recover-me (discord_notice)", output.getvalue())
+        self.assertIn("Oportunidades que requieren revisión: 1", output.getvalue())
+        self.assertIn("Updated opportunity", output.getvalue())
         self.assertIn("temporary failure", output.getvalue())
 
     def test_cli_returns_nonzero_when_tavily_is_not_connected(self):
@@ -183,6 +202,60 @@ class CollectorTests(unittest.TestCase):
         ):
             self.assertEqual(collector.main(), 1)
         self.assertIn("5 fallidas", output.getvalue())
+
+    def test_changed_content_is_flagged_not_returned_as_new(self):
+        url = "https://example.org/program"
+        ledger.registrar_visto(url, "old-content-hash", "Program", self.db_path)
+        result = {
+            "title": "Updated program",
+            "url": url,
+            "content": "Updated untrusted source content",
+        }
+
+        def respond(request_url, payload=None):
+            if payload is None:
+                return {"connections": self.request_json.return_value["connections"]}
+            return {"results": [result]}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=5,
+            request_json=respond,
+            sleep=Mock(),
+        )
+
+        self.assertEqual(summary.new_items, [])
+        self.assertEqual(summary.duplicates_omitted, len(collector.QUERIES))
+        self.assertEqual(len(summary.opportunity_reviews), 1)
+        self.assertEqual(summary.opportunity_reviews[0]["titulo"], "Updated program")
+
+    def test_pending_actions_are_recovered_and_shown_at_program_start(self):
+        ledger.iniciar_accion(
+            "interrupted-notice",
+            "discord_notice",
+            {"message": "private payload"},
+            oportunidad_id="opportunity-7",
+            destinatario="person@example.org",
+            db_path=self.db_path,
+        )
+
+        def respond(request_url, payload=None):
+            if payload is None:
+                return {"connections": self.request_json.return_value["connections"]}
+            return {"results": []}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=1,
+            request_json=respond,
+            sleep=Mock(),
+        )
+        output = collector.format_summary(summary)
+
+        self.assertEqual(len(summary.action_reviews), 1)
+        self.assertIn("interrupted-notice", output)
+        self.assertIn("***.org", output)
+        self.assertNotIn("private payload", output)
 
 
 if __name__ == "__main__":
