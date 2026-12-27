@@ -1,6 +1,9 @@
 from contextlib import closing
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from io import StringIO
+import hashlib
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -31,6 +34,58 @@ class CollectorTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def _connector_list(self, include_gemini=False):
+        connections = [
+            {
+                "provider": "tavily",
+                "gateway_base_url": (
+                    "http://sprite.internal/v1/gateway/tavily/conn-test"
+                ),
+                "usage_snippet": "curl -X POST $GATEWAY/search",
+            }
+        ]
+        if include_gemini:
+            connections.append(
+                {
+                    "provider": "google_gemini",
+                    "gateway_base_url": (
+                        "http://sprite.internal/v1/gateway/google_gemini/conn-gemini"
+                    ),
+                    "usage_snippet": (
+                        "curl -X POST "
+                        "$GATEWAY/v1beta/models/gemini-2.5-flash:generateContent"
+                    ),
+                }
+            )
+        return {"connections": connections}
+
+    def _store_approved_facts(self, url, content, read_at):
+        source_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        ledger.registrar_observacion(url, source_hash, "Program", self.db_path)
+        proposals = ledger.registrar_propuestas_hechos(
+            url,
+            {
+                "fecha_limite": (
+                    datetime.now(timezone.utc).date() + timedelta(days=30)
+                ).isoformat(),
+                "estado": "abierta",
+                "requisitos": "Student programmers",
+            },
+            None,
+            source_hash,
+            url,
+            read_at.isoformat(),
+            self.db_path,
+        )
+        for proposal_id in proposals:
+            ledger.decidir_propuesta_hecho(
+                proposal_id,
+                "aprobada",
+                "reviewer",
+                self.db_path,
+            )
+        return source_hash
 
     def test_collects_only_new_results_and_persists_seen_urls(self):
         result = {
@@ -158,7 +213,7 @@ class CollectorTests(unittest.TestCase):
             "collector.collect_report",
             return_value=summary,
         ), redirect_stdout(output):
-            exit_code = collector.main()
+            exit_code = collector.main([])
 
         self.assertEqual(exit_code, 0)
         self.assertIn("Youth Hackathon", output.getvalue())
@@ -184,7 +239,7 @@ class CollectorTests(unittest.TestCase):
             "collector.collect_report",
             return_value=summary,
         ), redirect_stdout(output):
-            exit_code = collector.main()
+            exit_code = collector.main([])
 
         self.assertEqual(exit_code, 1)
         self.assertIn("Conector Tavily: no conectado", output.getvalue())
@@ -200,7 +255,7 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.collect_report", return_value=summary), redirect_stdout(
             output
         ):
-            self.assertEqual(collector.main(), 1)
+            self.assertEqual(collector.main([]), 1)
         self.assertIn("5 fallidas", output.getvalue())
 
     def test_changed_content_is_flagged_not_returned_as_new(self):
@@ -234,7 +289,6 @@ class CollectorTests(unittest.TestCase):
             "interrupted-notice",
             "discord_notice",
             {"message": "private payload"},
-            oportunidad_id="opportunity-7",
             destinatario="person@example.org",
             db_path=self.db_path,
         )
@@ -256,6 +310,166 @@ class CollectorTests(unittest.TestCase):
         self.assertIn("interrupted-notice", output)
         self.assertIn("***.org", output)
         self.assertNotIn("private payload", output)
+
+    def test_stale_facts_without_revalidate_are_not_re_read(self):
+        url = "https://example.org/stale-no-read"
+        read_at = datetime.now(timezone.utc) - timedelta(days=8)
+        self._store_approved_facts(url, "unchanged-source", read_at)
+        calls = []
+
+        def respond(request_url, payload=None):
+            calls.append((request_url, payload))
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            return {"results": []}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+            revalidar=False,
+        )
+
+        self.assertTrue(all(not url.endswith("/extract") for url, _ in calls))
+        self.assertTrue(
+            all("generateContent" not in url for url, _ in calls)
+        )
+        self.assertEqual(len(summary.stale_opportunities), 1)
+        self.assertIn("antigüedad 8d", summary.stale_opportunities[0]["motivo"])
+        self.assertIn("límite 7 días", summary.stale_opportunities[0]["motivo"])
+
+    def test_revalidate_detects_changed_source_and_keeps_facts_pending_review(self):
+        url = "https://example.org/changed-source"
+        old_content = "Old official source content"
+        read_at = datetime.now(timezone.utc) - timedelta(days=8)
+        old_hash = self._store_approved_facts(url, old_content, read_at)
+        new_content = "Changed official source content"
+        new_hash = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        calls = []
+        proposed_facts = {
+            "fecha_limite": "2027-06-30",
+            "estado": "abierta",
+            "requisitos": "Programmers enrolled at university",
+        }
+
+        def respond(request_url, payload=None):
+            calls.append((request_url, payload))
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            if request_url.endswith("/extract"):
+                return {
+                    "results": [{"url": url, "raw_content": new_content}],
+                    "failed_results": [],
+                }
+            if "generateContent" in request_url:
+                return {
+                    "candidates": [
+                        {"content": {"parts": [{"text": json.dumps(proposed_facts)}]}}
+                    ]
+                }
+            return {"results": []}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=6,
+            request_json=respond,
+            sleep=Mock(),
+            revalidar=True,
+            gemini_daily_call_limit=1,
+        )
+
+        self.assertEqual(sum(url.endswith("/extract") for url, _ in calls), 1)
+        self.assertEqual(
+            sum("generateContent" in url for url, _ in calls),
+            1,
+        )
+        self.assertEqual(summary.gemini_calls_used_today, 1)
+        self.assertEqual(summary.fact_proposals_pending, 3)
+        self.assertEqual(summary.open_opportunities, [])
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            current = connection.execute(
+                """
+                SELECT estado_publicado, estado, hash_contenido
+                FROM opportunity_state WHERE url_normalizada = ?
+                """,
+                (url,),
+            ).fetchone()
+            changes = connection.execute(
+                """
+                SELECT tipo_hecho, hash_anterior, hash_nuevo
+                FROM fact_change_log
+                WHERE url_normalizada = ? ORDER BY id
+                """,
+                (url,),
+            ).fetchall()
+            source_changes = connection.execute(
+                """
+                SELECT hash_anterior, hash_nuevo, fuente
+                FROM source_change_log WHERE url_normalizada = ?
+                """,
+                (url,),
+            ).fetchall()
+        self.assertEqual(current, ("abierta", "requiere_revision", new_hash))
+        self.assertEqual(len(changes), 6)
+        self.assertTrue(all(row[1] == old_hash for row in changes[3:]))
+        self.assertTrue(all(row[2] == new_hash for row in changes[3:]))
+        self.assertEqual(source_changes, [(old_hash, new_hash, url)])
+
+    def test_gemini_call_limit_reserves_before_each_proposal(self):
+        items = [
+            {
+                "title": f"Opportunity {index}",
+                "url": f"https://example.org/opportunity-{index}",
+                "content": f"source text {index}",
+            }
+            for index in range(2)
+        ]
+        gemini_calls = []
+
+        def respond(request_url, payload=None):
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            if "generateContent" in request_url:
+                gemini_calls.append(payload)
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "fecha_limite": None,
+                                                "estado": "abierta",
+                                                "requisitos": None,
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            if request_url.endswith("/search"):
+                if payload["query"] == collector.QUERIES[0]:
+                    return {"results": items}
+                return {"results": []}
+            raise AssertionError("Unexpected simulated endpoint")
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=5,
+            request_json=respond,
+            sleep=Mock(),
+            gemini_daily_call_limit=1,
+        )
+
+        self.assertEqual(len(gemini_calls), 1)
+        self.assertEqual(summary.gemini_calls_used_today, 1)
+        self.assertTrue(
+            any("tope diario de llamadas Gemini" in message for _, message in summary.errors)
+        )
 
 
 if __name__ == "__main__":

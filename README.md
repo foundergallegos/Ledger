@@ -22,7 +22,35 @@ startup and displays recovered actions in its summary.
 subsequent content-hash observations, while `opportunity_state` stores the
 current hash and status separately. When a known URL's non-empty content hash
 changes, its state becomes `requiere_revision` and the observation is recorded;
-it is not returned as a new opportunity.
+it is not returned as a new opportunity. Hash transitions are also stored
+append-only in `source_change_log`, independently of whether Gemini has quota
+available to propose updated facts.
+
+Opportunity facts (`fecha_limite`, published `estado`, and `requisitos`) have
+nullable values, `*_leido_en`, `*_fuente`, and `*_hash_fuente` columns. Legacy
+rows are migrated with these fields left null; missing dates or sources are
+never fabricated. `estado_vigencia` is separate from the published status.
+Freshness defaults are 7 days for status, 14 for deadline, and 30 for
+requirements. Override them with `LEDGER_FACT_MAX_AGE_DAYS`, for example:
+
+```sh
+LEDGER_FACT_MAX_AGE_DAYS='{"estado":7,"fecha_limite":14,"requisitos":30}'
+```
+
+The collector does not reread expired sources by default. Pass `--revalidar` to
+use Tavily Extract for stale sources; each attempted source read reserves one
+Tavily credit first. If the source hash changed, Gemini proposes strictly
+validated facts and each proposal is appended to `fact_change_log` with both
+hashes. Proposals never change current facts until a person calls
+`ledger.decidir_propuesta_hecho(proposal_id, "aprobada", reviewer)`. Decisions
+are appended separately and the logs reject updates/deletions. Gemini calls
+reserve usage before sending and are capped at 10 per UTC day by default; set
+`GEMINI_DAILY_CALL_LIMIT` to change the cap. New-source fact proposals also use
+Gemini and require human approval.
+
+Expired facts are reported as `desactualizada` with exact age and limit. A
+past `fecha_limite` closes the opportunity. Actions passed an `oportunidad_id`
+are rejected unless the published status and all present facts are current.
 
 Run the tests with `python -m unittest discover -s tests`.
 
@@ -42,5 +70,7 @@ TAVILY_DAILY_CREDIT_LIMIT=15 python3 collector.py
 ```
 
 The command prints new results, omitted duplicates, today's credit use, and
-errors recorded during that run. It exits non-zero if Tavily is not connected
-or if every attempted search query fails.
+errors recorded during that run. It also separates fresh-open, stale, closed,
+and review-required opportunities. Add `--revalidar` to reread stale sources.
+It exits non-zero if Tavily is not connected or if every attempted search
+query fails.

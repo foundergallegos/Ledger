@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import sqlite3
@@ -16,6 +17,36 @@ class LedgerTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def _store_approved_facts(self, url, read_at=None, deadline=None):
+        source_text = "Official opportunity details"
+        source_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        read_at = read_at or datetime.now(timezone.utc)
+        ledger.registrar_observacion(
+            url, source_hash, "Program", self.db_path
+        )
+        proposal_ids = ledger.registrar_propuestas_hechos(
+            url,
+            {
+                "fecha_limite": deadline
+                or (datetime.now(timezone.utc).date() + timedelta(days=30)).isoformat(),
+                "estado": "abierta",
+                "requisitos": "Students aged 16-24",
+            },
+            None,
+            source_hash,
+            url,
+            read_at.isoformat(),
+            self.db_path,
+        )
+        for proposal_id in proposal_ids:
+            ledger.decidir_propuesta_hecho(
+                proposal_id,
+                "aprobada",
+                "human-reviewer",
+                self.db_path,
+            )
+        return source_hash
 
     def test_seen_item_duplicate_is_rejected_after_url_normalization(self):
         self.assertTrue(
@@ -88,7 +119,6 @@ class LedgerTests(unittest.TestCase):
                 "discord_notice",
                 payload,
                 simulate_crash,
-                oportunidad_id="opportunity-1",
                 destinatario="person@example.org",
                 db_path=self.db_path,
             )
@@ -103,7 +133,6 @@ class LedgerTests(unittest.TestCase):
                 "discord_notice",
                 payload,
                 simulate_crash,
-                oportunidad_id="opportunity-1",
                 destinatario="person@example.org",
                 db_path=self.db_path,
             )
@@ -252,6 +281,117 @@ class LedgerTests(unittest.TestCase):
             ledger.oportunidades_requieren_revision(self.db_path)[0]["titulo"],
             "Updated program",
         )
+
+    def test_fresh_approved_facts_are_current_and_open(self):
+        url = "https://example.org/fresh"
+        source_hash = self._store_approved_facts(url)
+
+        verdict = ledger.verificar_vigencia(url, db_path=self.db_path)
+
+        self.assertTrue(verdict["es_vigente"])
+        self.assertTrue(verdict["es_abierta"])
+        facts = ledger.hechos_oportunidad(url, self.db_path)
+        self.assertEqual(facts["estado"]["valor"], "abierta")
+        self.assertIsNotNone(facts["estado"]["leido_en"])
+        self.assertEqual(facts["estado"]["fuente"], url)
+        self.assertEqual(facts["estado"]["hash_fuente"], source_hash)
+
+    def test_old_fact_is_rejected_with_exact_age_and_limit(self):
+        url = "https://example.org/old-facts"
+        read_at = datetime.now(timezone.utc) - timedelta(days=8)
+        self._store_approved_facts(url, read_at=read_at)
+
+        verdict = ledger.verificar_vigencia(
+            url,
+            now=read_at + timedelta(days=8, seconds=1),
+            db_path=self.db_path,
+        )
+
+        self.assertFalse(verdict["es_abierta"])
+        self.assertEqual(verdict["estado"], "desactualizada")
+        self.assertIn("8d 00h 00m 01.000000s", verdict["motivo"])
+        self.assertIn("límite 7 días", verdict["motivo"])
+
+    def test_action_for_stale_opportunity_is_blocked_before_callback(self):
+        url = "https://example.org/action-stale"
+        read_at = datetime.now(timezone.utc) - timedelta(days=8)
+        self._store_approved_facts(url, read_at=read_at)
+        callback_calls = []
+
+        with self.assertRaises(ledger.OpportunityNotCurrentError):
+            ledger.ejecutar_accion(
+                "stale-action",
+                "discord_notice",
+                {"message": "Should not be sent"},
+                callback_calls.append,
+                oportunidad_id=url,
+                db_path=self.db_path,
+            )
+
+        self.assertEqual(callback_calls, [])
+
+    def test_past_deadline_closes_opportunity(self):
+        url = "https://example.org/past-deadline"
+        source_hash = self._store_approved_facts(
+            url,
+            deadline=(datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat(),
+        )
+
+        verdict = ledger.verificar_vigencia(url, db_path=self.db_path)
+
+        self.assertEqual(verdict["estado"], "cerrada")
+        self.assertFalse(verdict["es_abierta"])
+        self.assertIn("oportunidad cerrada", verdict["motivo"])
+
+    def test_fact_change_and_decision_logs_are_append_only(self):
+        url = "https://example.org/append-only"
+        self._store_approved_facts(url)
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            proposal_id = connection.execute(
+                "SELECT id FROM fact_change_log ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            decision_id = connection.execute(
+                "SELECT id FROM fact_change_decisions ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "UPDATE fact_change_log SET valor_propuesto = 'altered' WHERE id = ?",
+                    (proposal_id,),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "DELETE FROM fact_change_decisions WHERE id = ?",
+                    (decision_id,),
+                )
+
+    def test_source_hash_change_log_is_append_only(self):
+        url = "https://example.org/source-history"
+        ledger.registrar_observacion(url, "hash-before", "Program", self.db_path)
+        ledger.registrar_observacion(url, "hash-after", "Program", self.db_path)
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            history = connection.execute(
+                """
+                SELECT hash_anterior, hash_nuevo
+                FROM source_change_log WHERE url_normalizada = ?
+                """,
+                (url,),
+            ).fetchall()
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    """
+                    UPDATE source_change_log SET hash_nuevo = 'altered'
+                    WHERE url_normalizada = ?
+                    """,
+                    (url,),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "DELETE FROM source_change_log WHERE url_normalizada = ?",
+                    (url,),
+                )
+        self.assertEqual(history, [("hash-before", "hash-after")])
 
     def test_schema_migration_preserves_existing_actions_approvals_and_errors(self):
         with closing(sqlite3.connect(self.db_path)) as connection:
