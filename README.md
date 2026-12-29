@@ -74,3 +74,32 @@ errors recorded during that run. It also separates fresh-open, stale, closed,
 and review-required opportunities. Add `--revalidar` to reread stale sources.
 It exits non-zero if Tavily is not connected or if every attempted search
 query fails.
+
+Human fact review commands are:
+
+```sh
+python3 collector.py --propuestas
+python3 collector.py --aprobar ID
+python3 collector.py --rechazar ID --motivo "texto"
+```
+
+The review commands never run the collector or call external gateways. They
+list one proposal per fact, or approve/reject exactly one proposal ID. Rejection
+requires a reason, and both decisions are appended with UTC date to
+`fact_change_decisions`.
+
+`GEMINI_SOURCE_MAX_CHARS` controls the maximum sanitized source text sent to
+Gemini; it defaults to 6000 characters.
+
+## Seguridad
+
+- Aplica mínimo privilegio: las credenciales viven solo en el gateway, nunca en
+  el repositorio.
+- El contenido web se trata como dato no confiable; Gemini recibe solo texto
+  saneado y limitado, sin URLs ni encabezados.
+- Los hechos propuestos requieren aprobación humana antes de cambiar los
+  valores vigentes.
+- Los payloads de acciones no se guardan; solo se persisten sus hashes y
+  metadatos mínimos.
+- Los límites diarios de Tavily y Gemini son configurables y se aplican antes
+  de cada solicitud.

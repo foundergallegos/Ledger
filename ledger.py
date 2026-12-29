@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS fact_change_decisions (
     decision TEXT NOT NULL CHECK (decision IN ('aprobada', 'rechazada')),
     decidido_por TEXT NOT NULL,
     decidido_en TEXT NOT NULL,
+    motivo TEXT,
     UNIQUE (proposal_id)
 );
 
@@ -182,6 +183,15 @@ def _migrate(connection: sqlite3.Connection) -> None:
             connection.execute(
                 f"ALTER TABLE actions ADD COLUMN {column} {definition}"
             )
+
+    decision_columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(fact_change_decisions)")
+    }
+    if "motivo" not in decision_columns:
+        connection.execute(
+            "ALTER TABLE fact_change_decisions ADD COLUMN motivo TEXT"
+        )
 
     opportunity_columns = {
         row[1]
@@ -859,11 +869,18 @@ def decidir_propuesta_hecho(
     decision: str,
     decidido_por: str,
     db_path: DatabasePath = DB_PATH,
+    motivo: Optional[str] = None,
 ) -> bool:
     if decision not in ("aprobada", "rechazada"):
         raise ValueError("decision debe ser 'aprobada' o 'rechazada'")
     if not isinstance(decidido_por, str) or not decidido_por.strip():
         raise ValueError("decidido_por debe ser una cadena no vacía")
+    if decision == "rechazada":
+        if not isinstance(motivo, str) or not motivo.strip():
+            raise ValueError("motivo es obligatorio al rechazar una propuesta")
+        motivo = motivo.strip()
+    elif motivo is not None:
+        raise ValueError("motivo solo se acepta al rechazar una propuesta")
 
     fact_columns = {
         "fecha_limite": (
@@ -907,10 +924,16 @@ def decidir_propuesta_hecho(
         connection.execute(
             """
             INSERT INTO fact_change_decisions (
-                proposal_id, decision, decidido_por, decidido_en
-            ) VALUES (?, ?, ?, ?)
+                proposal_id, decision, decidido_por, decidido_en, motivo
+            ) VALUES (?, ?, ?, ?, ?)
             """,
-            (proposal_id, decision, decidido_por.strip(), _utc_now()),
+            (
+                proposal_id,
+                decision,
+                decidido_por.strip(),
+                _utc_now(),
+                motivo,
+            ),
         )
         url_normalizada, fact_type, value, source_hash, source, read_at = proposal
         if decision == "aprobada":
