@@ -51,7 +51,7 @@ class ProbeGeminiTests(TestCase):
             return MockResponse()
 
         status, text = probar_gemini.probe(
-            "models/gemini-2.5-flash-lite",
+            "models/gemini-3.5-flash-lite",
             request_json=request_json,
             open_url=open_url,
         )
@@ -64,7 +64,7 @@ class ProbeGeminiTests(TestCase):
         request = generate_calls[0]
         self.assertTrue(
             request.full_url.endswith(
-                "/v1beta/models/gemini-2.5-flash-lite:generateContent"
+                "/v1beta/models/gemini-3.5-flash-lite:generateContent"
             )
         )
         self.assertNotIn("Authorization", request.headers)
@@ -80,7 +80,7 @@ class ProbeGeminiTests(TestCase):
             return_value=(200, "x" * 250),
         ), redirect_stdout(output):
             self.assertEqual(
-                probar_gemini.main(["models/gemini-2.5-flash-lite"]),
+                probar_gemini.main(["models/gemini-3.5-flash-lite"]),
                 0,
             )
         self.assertEqual(output.getvalue(), "HTTP 200: " + ("x" * 200) + "\n")

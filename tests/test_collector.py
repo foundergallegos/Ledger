@@ -376,15 +376,15 @@ class CollectorTests(unittest.TestCase):
             request_json=respond,
             sleep=Mock(),
             revalidar=True,
-            gemini_daily_call_limit=1,
+            gemini_daily_call_limit=2,
         )
 
         self.assertEqual(sum(url.endswith("/extract") for url, _ in calls), 1)
         self.assertEqual(
             sum("generateContent" in url for url, _ in calls),
-            1,
+            2,
         )
-        self.assertEqual(summary.gemini_calls_used_today, 1)
+        self.assertEqual(summary.gemini_calls_used_today, 2)
         self.assertEqual(summary.fact_proposals_pending, 3)
         self.assertEqual(summary.open_opportunities, [])
         with closing(sqlite3.connect(self.db_path)) as connection:
@@ -454,7 +454,8 @@ class CollectorTests(unittest.TestCase):
                     "failed_results": [],
                 }
             if "generateContent" in request_url:
-                gemini_requests.append(payload)
+                if "systemInstruction" in payload:
+                    gemini_requests.append(payload)
                 return {
                     "candidates": [
                         {
@@ -475,7 +476,7 @@ class CollectorTests(unittest.TestCase):
                 request_json=respond,
                 sleep=Mock(),
                 revalidar=True,
-                gemini_daily_call_limit=1,
+                gemini_daily_call_limit=2,
             )
 
         self.assertEqual(summary.fact_proposals_pending, 3)
@@ -512,7 +513,7 @@ class CollectorTests(unittest.TestCase):
             default_endpoint = collector.discover_gemini_endpoint(gateway)
         self.assertTrue(
             default_endpoint.endswith(
-                "/v1beta/models/gemini-2.5-flash-lite:generateContent"
+                "/v1beta/models/gemini-3.5-flash-lite:generateContent"
             )
         )
 
@@ -559,7 +560,7 @@ class CollectorTests(unittest.TestCase):
             revalidar=True,
         )
         self.assertFalse(any(request_url.endswith("/extract") for request_url, _ in calls))
-        self.assertEqual(summary.credits_used_today, len(collector.QUERIES))
+        self.assertEqual(summary.credits_used_today, 0)
         self.assertIn("Gemini no está disponible", summary.revalidation_blocked_reason)
         self.assertTrue(
             any(
@@ -593,7 +594,81 @@ class CollectorTests(unittest.TestCase):
             gemini_daily_call_limit=1,
         )
         self.assertFalse(any(url.endswith("/extract") for url, _ in calls))
+        self.assertEqual(summary.credits_used_today, 0)
         self.assertIn("tope diario", summary.revalidation_blocked_reason)
+
+    def test_gemini_model_404_aborts_revalidation_before_tavily_credits(self):
+        url = "https://example.org/model-not-found"
+        self._store_approved_facts(
+            url,
+            "old source",
+            datetime.now(timezone.utc) - timedelta(days=8),
+        )
+        calls = []
+
+        def respond(request_url, payload=None):
+            calls.append((request_url, payload))
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            if "generateContent" in request_url:
+                raise collector.GatewayHTTPError(404)
+            self.fail("Tavily no debe llamarse después del HTTP 404 de Gemini")
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+            revalidar=True,
+        )
+
+        self.assertEqual(
+            [request_url for request_url, _ in calls],
+            [
+                collector.GATEWAY_LIST_URL,
+                "http://sprite.internal/v1/gateway/google_gemini/conn-gemini"
+                "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            ],
+        )
+        self.assertEqual(summary.credits_used_today, 0)
+        self.assertIn(
+            "modelo no disponible: configura GEMINI_MODEL",
+            summary.revalidation_blocked_reason,
+        )
+        self.assertIn(
+            "modelo no disponible: configura GEMINI_MODEL",
+            collector.format_summary(summary),
+        )
+        self.assertTrue(summary.gemini_circuit_open)
+
+    def test_model_404_in_regular_collection_is_reported_clearly(self):
+        gemini_calls = []
+        result = {
+            "title": "New program",
+            "url": "https://example.org/new-program",
+            "content": "Program information",
+        }
+
+        def respond(request_url, payload=None):
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            if "generateContent" in request_url:
+                gemini_calls.append(payload)
+                raise collector.GatewayHTTPError(404)
+            return {"results": [result]}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+        )
+        self.assertEqual(len(gemini_calls), 1)
+        self.assertTrue(summary.gemini_circuit_open)
+        self.assertIn(
+            "modelo no disponible: configura GEMINI_MODEL",
+            collector.format_summary(summary),
+        )
 
     def test_revalidation_gemini_circuit_breaker_retries_then_stops_sources(self):
         old_read_at = datetime.now(timezone.utc) - timedelta(days=8)
@@ -624,6 +699,12 @@ class CollectorTests(unittest.TestCase):
             if "generateContent" in request_url:
                 gemini_calls.append(payload)
                 if len(gemini_calls) == 1:
+                    return {
+                        "candidates": [
+                            {"content": {"parts": [{"text": "ok"}]}}
+                        ]
+                    }
+                if len(gemini_calls) == 2:
                     raise collector.GatewayHTTPError(429, "2")
                 raise collector.GatewayHTTPError(503)
             return {"results": []}
@@ -635,10 +716,10 @@ class CollectorTests(unittest.TestCase):
             request_json=respond,
             sleep=sleep,
             revalidar=True,
-            gemini_daily_call_limit=2,
+            gemini_daily_call_limit=3,
         )
 
-        self.assertEqual(len(gemini_calls), 2)
+        self.assertEqual(len(gemini_calls), 3)
         self.assertEqual(sleep.call_args_list, [call(2.0)])
         self.assertEqual(len(extract_calls), 1)
         self.assertTrue(summary.gemini_circuit_open)
@@ -646,7 +727,7 @@ class CollectorTests(unittest.TestCase):
             [message for _, message in summary.errors],
             ["HTTP 503"],
         )
-        self.assertEqual(summary.gemini_calls_used_today, 2)
+        self.assertEqual(summary.gemini_calls_used_today, 3)
 
     def test_gemini_retries_403_429_and_5xx_once_with_retry_after(self):
         for status in (403, 429, 500, 599):

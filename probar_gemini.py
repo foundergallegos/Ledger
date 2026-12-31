@@ -58,7 +58,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Envía una única solicitud de prueba al conector Gemini."
     )
-    parser.add_argument("model", help="Modelo, por ejemplo models/gemini-2.5-flash-lite")
+    parser.add_argument("model", help="Modelo, por ejemplo models/gemini-3.5-flash-lite")
     args = parser.parse_args(argv)
     status, text = probe(args.model)
     print(f"HTTP {status}: {text[:200]}")

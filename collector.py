@@ -27,7 +27,7 @@ DAILY_CREDIT_LIMIT_ENV = "TAVILY_DAILY_CREDIT_LIMIT"
 DEFAULT_GEMINI_DAILY_CALL_LIMIT = 10
 GEMINI_DAILY_CALL_LIMIT_ENV = "GEMINI_DAILY_CALL_LIMIT"
 GEMINI_MODEL_ENV = "GEMINI_MODEL"
-DEFAULT_GEMINI_MODEL = "models/gemini-2.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "models/gemini-3.5-flash-lite"
 DEFAULT_GEMINI_SOURCE_MAX_CHARS = 6000
 GEMINI_SOURCE_MAX_CHARS_ENV = "GEMINI_SOURCE_MAX_CHARS"
 FACT_MAX_AGE_DAYS_ENV = "LEDGER_FACT_MAX_AGE_DAYS"
@@ -116,6 +116,7 @@ class GeminiCircuitOpenError(RuntimeError):
             else "Gemini falló tras un reintento"
         )
         super().__init__(message or detail)
+        self.status_code = status
 
 
 def _request_json(url: str, payload: Optional[dict] = None) -> dict:
@@ -632,12 +633,68 @@ def _propose_facts(
         )
         summary.fact_proposals_pending += len(proposal_ids)
     except Exception as exc:
-        message = str(exc)
-        if isinstance(exc, GeminiCircuitOpenError):
+        status = _http_status(exc)
+        if status == 404:
             summary.gemini_circuit_open = True
+            message = "modelo no disponible: configura GEMINI_MODEL"
+        elif isinstance(exc, GeminiCircuitOpenError):
+            summary.gemini_circuit_open = True
+            message = str(exc)
+        else:
             message = str(exc)
         ledger.error(component, message, db_path)
         summary.errors.append((component, message))
+
+
+def _check_gemini_before_revalidation(
+    gemini_url: str,
+    db_path: DatabasePath,
+    gemini_call_limit: int,
+    request_json: Callable[..., dict],
+    sleep: Callable[[float], None],
+    summary: CollectionSummary,
+) -> bool:
+    component = "collector.gemini.preflight"
+    if not _reserve_gemini_call(db_path, gemini_call_limit):
+        message = "tope diario de llamadas Gemini alcanzado"
+        summary.gemini_circuit_open = True
+        summary.revalidation_blocked_reason = (
+            f"{message}; no se releen fuentes ni se reservan créditos Tavily"
+        )
+        _record_error(summary, component, summary.revalidation_blocked_reason, db_path)
+        return False
+
+    payload = {
+        "contents": [
+            {"role": "user", "parts": [{"text": "Responde solo: ok"}]}
+        ]
+    }
+    try:
+        response = _request_gemini_with_retry(
+            gemini_url,
+            payload,
+            request_json,
+            sleep,
+            lambda: _reserve_gemini_call(db_path, gemini_call_limit),
+        )
+        _gemini_response_text(response)
+        return True
+    except Exception as exc:
+        status = _http_status(exc)
+        if status == 404:
+            message = "modelo no disponible: configura GEMINI_MODEL"
+        elif isinstance(exc, GeminiCircuitOpenError):
+            message = str(exc)
+        elif status is not None:
+            message = f"HTTP {status}"
+        else:
+            message = f"Gemini no disponible ({type(exc).__name__})"
+        summary.gemini_circuit_open = True
+        summary.revalidation_blocked_reason = (
+            f"{message}; no se releen fuentes ni se reservan créditos Tavily"
+        )
+        _record_error(summary, component, summary.revalidation_blocked_reason, db_path)
+        return False
 
 
 def _search(
@@ -937,21 +994,24 @@ def collect_report(
             summary.revalidation_blocked_reason,
             db_path,
         )
-    elif (
-        revalidar
-        and _gemini_calls_used_today(db_path) >= gemini_limit
+        summary.credits_used_today = _credits_used_today(db_path)
+        summary.gemini_calls_used_today = _gemini_calls_used_today(db_path)
+        _update_vigency_summary(summary, db_path, max_age_days)
+        return summary
+    elif revalidar and not _check_gemini_before_revalidation(
+        gemini_url,
+        db_path,
+        gemini_limit,
+        request_json,
+        sleep,
+        summary,
     ):
-        summary.revalidation_blocked_reason = (
-            "tope diario de llamadas Gemini alcanzado; no se releen fuentes "
-            "ni se reservan créditos Tavily"
-        )
-        _record_error(
-            summary,
-            "collector.tavily.revalidate",
-            summary.revalidation_blocked_reason,
-            db_path,
-        )
-    elif revalidar:
+        summary.credits_used_today = _credits_used_today(db_path)
+        summary.gemini_calls_used_today = _gemini_calls_used_today(db_path)
+        _update_vigency_summary(summary, db_path, max_age_days)
+        return summary
+
+    if revalidar:
         _revalidate_saved_opportunities(
             db_path,
             daily_limit,
