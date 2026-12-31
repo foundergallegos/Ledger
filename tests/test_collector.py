@@ -506,6 +506,231 @@ class CollectorTests(unittest.TestCase):
             "cerrada",
         )
 
+    def test_gemini_model_uses_environment_override_and_default(self):
+        gateway = Mock(return_value=self._connector_list(include_gemini=True))
+        with patch.dict("os.environ", {}, clear=True):
+            default_endpoint = collector.discover_gemini_endpoint(gateway)
+        self.assertTrue(
+            default_endpoint.endswith(
+                "/v1beta/models/gemini-2.5-flash-lite:generateContent"
+            )
+        )
+
+        with patch.dict(
+            "os.environ",
+            {collector.GEMINI_MODEL_ENV: "models/custom-model"},
+        ):
+            configured_endpoint = collector.discover_gemini_endpoint(gateway)
+        self.assertTrue(
+            configured_endpoint.endswith(
+                "/v1beta/models/custom-model:generateContent"
+            )
+        )
+        explicit_endpoint = collector.discover_gemini_endpoint(
+            gateway,
+            "models/argument-model",
+        )
+        self.assertTrue(
+            explicit_endpoint.endswith(
+                "/v1beta/models/argument-model:generateContent"
+            )
+        )
+
+    def test_revalidation_without_gemini_does_not_reserve_tavily_extract_credit(self):
+        url = "https://example.org/no-gemini"
+        self._store_approved_facts(
+            url,
+            "old source",
+            datetime.now(timezone.utc) - timedelta(days=8),
+        )
+        calls = []
+
+        def respond(request_url, payload=None):
+            calls.append((request_url, payload))
+            if request_url == collector.GATEWAY_LIST_URL:
+                return {"connections": self._connector_list()["connections"]}
+            return {"results": []}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+            revalidar=True,
+        )
+        self.assertFalse(any(request_url.endswith("/extract") for request_url, _ in calls))
+        self.assertEqual(summary.credits_used_today, len(collector.QUERIES))
+        self.assertIn("Gemini no está disponible", summary.revalidation_blocked_reason)
+        self.assertTrue(
+            any(
+                "no se releen fuentes" in message
+                for _, message in summary.errors
+            )
+        )
+
+    def test_revalidation_does_not_extract_when_gemini_daily_limit_is_exhausted(self):
+        url = "https://example.org/gemini-limit"
+        self._store_approved_facts(
+            url,
+            "old source",
+            datetime.now(timezone.utc) - timedelta(days=8),
+        )
+        self.assertTrue(collector._reserve_gemini_call(self.db_path, 1))
+        calls = []
+
+        def respond(request_url, payload=None):
+            calls.append((request_url, payload))
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            return {"results": []}
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+            revalidar=True,
+            gemini_daily_call_limit=1,
+        )
+        self.assertFalse(any(url.endswith("/extract") for url, _ in calls))
+        self.assertIn("tope diario", summary.revalidation_blocked_reason)
+
+    def test_revalidation_gemini_circuit_breaker_retries_then_stops_sources(self):
+        old_read_at = datetime.now(timezone.utc) - timedelta(days=8)
+        urls = [
+            "https://example.org/circuit-a",
+            "https://example.org/circuit-b",
+        ]
+        for url in urls:
+            self._store_approved_facts(url, f"old source {url}", old_read_at)
+
+        gemini_calls = []
+        extract_calls = []
+
+        def respond(request_url, payload=None):
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list(include_gemini=True)
+            if request_url.endswith("/extract"):
+                extract_calls.append(payload)
+                return {
+                    "results": [
+                        {
+                            "url": payload["urls"][0],
+                            "raw_content": "changed source content",
+                        }
+                    ],
+                    "failed_results": [],
+                }
+            if "generateContent" in request_url:
+                gemini_calls.append(payload)
+                if len(gemini_calls) == 1:
+                    raise collector.GatewayHTTPError(429, "2")
+                raise collector.GatewayHTTPError(503)
+            return {"results": []}
+
+        sleep = Mock()
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=sleep,
+            revalidar=True,
+            gemini_daily_call_limit=2,
+        )
+
+        self.assertEqual(len(gemini_calls), 2)
+        self.assertEqual(sleep.call_args_list, [call(2.0)])
+        self.assertEqual(len(extract_calls), 1)
+        self.assertTrue(summary.gemini_circuit_open)
+        self.assertEqual(
+            [message for _, message in summary.errors],
+            ["HTTP 503"],
+        )
+        self.assertEqual(summary.gemini_calls_used_today, 2)
+
+    def test_gemini_retries_403_429_and_5xx_once_with_retry_after(self):
+        for status in (403, 429, 500, 599):
+            with self.subTest(status=status):
+                request_json = Mock(
+                    side_effect=[
+                        collector.GatewayHTTPError(status, "1.5"),
+                        {"candidates": []},
+                    ]
+                )
+                sleep = Mock()
+                reserve_retry = Mock(return_value=True)
+                response = collector._request_gemini_with_retry(
+                    "http://sprite.internal/gemini",
+                    {"contents": []},
+                    request_json,
+                    sleep,
+                    reserve_retry,
+                )
+                self.assertEqual(response, {"candidates": []})
+                self.assertEqual(request_json.call_count, 2)
+                sleep.assert_called_once_with(1.5)
+                reserve_retry.assert_called_once_with()
+
+    def test_summary_groups_errors_and_verbose_shows_all_stale_opportunities(self):
+        stale = [
+            {"titulo": f"Stale {index}", "url": f"https://example.org/{index}", "motivo": "old"}
+            for index in range(7)
+        ]
+        summary = collector.CollectionSummary(
+            credit_limit=15,
+            stale_opportunities=stale,
+            errors=[("gemini", "HTTP 429")] * 10,
+        )
+
+        concise = collector.format_summary(summary)
+        self.assertIn("HTTP 429 x10", concise)
+        self.assertIn("Stale 4", concise)
+        self.assertNotIn("Stale 5", concise)
+        verbose = collector.format_summary(summary, verbose=True)
+        self.assertIn("Stale 6", verbose)
+
+        output = StringIO()
+        with patch("collector.collect_report", return_value=summary), redirect_stdout(
+            output
+        ):
+            self.assertEqual(collector.main(["--verbose"]), 0)
+        self.assertIn("Stale 6", output.getvalue())
+
+    def test_unsafe_social_and_credential_urls_are_discarded_before_persistence(self):
+        urls = [
+            "https://www.linkedin.com/in/someone/",
+            "https://www.instagram.com/p/abc123/",
+            "https://m.facebook.com/person/posts/123",
+            "https://name:password@example.org/program",
+        ]
+
+        def respond(request_url, payload=None):
+            if request_url == collector.GATEWAY_LIST_URL:
+                return self._connector_list()
+            return {
+                "results": [
+                    {"url": url, "title": "Filtered result", "content": "text"}
+                    for url in urls
+                ]
+            }
+
+        summary = collector.collect_report(
+            self.db_path,
+            daily_credit_limit=10,
+            request_json=respond,
+            sleep=Mock(),
+        )
+        self.assertEqual(summary.urls_discarded, len(urls) * len(collector.QUERIES))
+        self.assertEqual(summary.new_items, [])
+        for url in urls:
+            self.assertFalse(ledger.ya_visto(url, db_path=self.db_path))
+        formatted = collector.format_summary(summary)
+        self.assertIn("perfil de LinkedIn", formatted)
+        self.assertIn("post o reel de Instagram", formatted)
+        self.assertIn("post de Facebook", formatted)
+        self.assertIn("usuario o credenciales", formatted)
+        self.assertNotIn("name:password@", formatted)
+
     def test_human_review_cli_lists_and_decides_pending_proposals(self):
         url = "https://example.org/review-proposal"
         source_hash = hashlib.sha256(b"source text").hexdigest()

@@ -1,6 +1,7 @@
 """Collect new opportunities through the Sprite's Tavily connector."""
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 import hashlib
@@ -13,6 +14,8 @@ import sqlite3
 import sys
 import time
 from typing import Callable, Mapping, Optional, Union
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 import ledger
@@ -23,6 +26,8 @@ DEFAULT_DAILY_CREDIT_LIMIT = 5
 DAILY_CREDIT_LIMIT_ENV = "TAVILY_DAILY_CREDIT_LIMIT"
 DEFAULT_GEMINI_DAILY_CALL_LIMIT = 10
 GEMINI_DAILY_CALL_LIMIT_ENV = "GEMINI_DAILY_CALL_LIMIT"
+GEMINI_MODEL_ENV = "GEMINI_MODEL"
+DEFAULT_GEMINI_MODEL = "models/gemini-2.5-flash-lite"
 DEFAULT_GEMINI_SOURCE_MAX_CHARS = 6000
 GEMINI_SOURCE_MAX_CHARS_ENV = "GEMINI_SOURCE_MAX_CHARS"
 FACT_MAX_AGE_DAYS_ENV = "LEDGER_FACT_MAX_AGE_DAYS"
@@ -84,12 +89,33 @@ class CollectionSummary:
     closed_opportunities: list[dict] = field(default_factory=list)
     fact_proposals_pending: int = 0
     gemini_calls_used_today: int = 0
+    gemini_circuit_open: bool = False
+    revalidation_blocked_reason: Optional[str] = None
+    urls_discarded: int = 0
 
 
 class _DailyCreditLimitReached(Exception):
     def __init__(self, last_error: Optional[Exception] = None):
         super().__init__("Tavily daily credit limit reached")
         self.last_error = last_error
+
+
+class GatewayHTTPError(RuntimeError):
+    def __init__(self, status_code: int, retry_after: Optional[str] = None):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class GeminiCircuitOpenError(RuntimeError):
+    def __init__(self, cause: Exception, message: Optional[str] = None):
+        status = _http_status(cause)
+        detail = (
+            f"HTTP {status}"
+            if status is not None
+            else "Gemini falló tras un reintento"
+        )
+        super().__init__(message or detail)
 
 
 def _request_json(url: str, payload: Optional[dict] = None) -> dict:
@@ -102,8 +128,13 @@ def _request_json(url: str, payload: Optional[dict] = None) -> dict:
         method = "POST"
 
     request = Request(url, data=data, headers=headers, method=method)
-    with urlopen(request, timeout=30) as response:
-        body = response.read().decode("utf-8")
+    try:
+        with urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8")
+    except HTTPError as exc:
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        exc.close()
+        raise GatewayHTTPError(exc.code, retry_after) from None
     result = json.loads(body)
     if not isinstance(result, dict):
         raise ValueError("La respuesta de Tavily/Sprites no es un objeto JSON")
@@ -174,7 +205,25 @@ def _tavily_endpoints(connections: list[dict]) -> tuple[str, str]:
     return f"{base_url}/search", f"{base_url}/extract"
 
 
-def _gemini_endpoint(connections: list[dict]) -> Optional[str]:
+def _gemini_model_name(model: Optional[str] = None) -> str:
+    configured_model = (
+        model
+        if model is not None
+        else os.environ.get(GEMINI_MODEL_ENV, DEFAULT_GEMINI_MODEL)
+    )
+    if not isinstance(configured_model, str):
+        raise ValueError("GEMINI_MODEL debe ser una cadena")
+    configured_model = configured_model.strip()
+    match = re.fullmatch(r"models/([A-Za-z0-9._-]+)", configured_model)
+    if match is None:
+        raise ValueError("GEMINI_MODEL debe tener el formato models/<modelo>")
+    return match.group(1)
+
+
+def _gemini_endpoint(
+    connections: list[dict],
+    model: Optional[str] = None,
+) -> Optional[str]:
     matches = _connector_matches(connections, "gemini")
     if not matches:
         return None
@@ -186,6 +235,9 @@ def _gemini_endpoint(connections: list[dict]) -> Optional[str]:
     usage_snippet = connector.get("usage_snippet")
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError("El conector Gemini no publicó gateway_base_url")
+    base_parts = urlsplit(base_url)
+    if base_parts.username is not None or base_parts.password is not None:
+        raise ValueError("gateway_base_url de Gemini no puede incluir credenciales")
     if not isinstance(usage_snippet, str):
         raise ValueError("El conector Gemini no publicó usage_snippet")
     match = re.search(
@@ -196,7 +248,20 @@ def _gemini_endpoint(connections: list[dict]) -> Optional[str]:
         raise ValueError(
             "El usage_snippet de Gemini no confirma una ruta generateContent compatible"
         )
-    return f"{base_url.rstrip('/')}{match.group(1)}"
+    model_name = _gemini_model_name(model)
+    route_prefix = match.group(1).split("/models/", 1)[0]
+    return f"{base_url.rstrip('/')}{route_prefix}/models/{model_name}:generateContent"
+
+
+def discover_gemini_endpoint(
+    request_json: Callable[..., dict] = _request_json,
+    model: Optional[str] = None,
+) -> str:
+    gateway_list = request_json(GATEWAY_LIST_URL)
+    endpoint = _gemini_endpoint(_gateway_connections(gateway_list), model)
+    if endpoint is None:
+        raise RuntimeError("Gemini no está conectado y autorizado para este Sprite")
+    return endpoint
 
 
 def _daily_credit_limit(value: Optional[int]) -> int:
@@ -533,7 +598,10 @@ def _propose_facts(
     gemini_call_limit: int,
     request_json: Callable[..., dict],
     summary: CollectionSummary,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
+    if summary.gemini_circuit_open:
+        return
     component = "collector.gemini.facts"
     if gemini_url is None:
         ledger.error(component, "Gemini no está conectado para este Sprite", db_path)
@@ -545,9 +613,12 @@ def _propose_facts(
         summary.errors.append((component, message))
         return
     try:
-        response = request_json(
+        response = _request_gemini_with_retry(
             gemini_url,
             _gemini_request_body(source_text),
+            request_json,
+            sleep,
+            lambda: _reserve_gemini_call(db_path, gemini_call_limit),
         )
         proposals = _validate_fact_proposal(_gemini_response_text(response))
         proposal_ids = ledger.registrar_propuestas_hechos(
@@ -561,8 +632,12 @@ def _propose_facts(
         )
         summary.fact_proposals_pending += len(proposal_ids)
     except Exception as exc:
-        ledger.error(component, str(exc), db_path)
-        summary.errors.append((component, str(exc)))
+        message = str(exc)
+        if isinstance(exc, GeminiCircuitOpenError):
+            summary.gemini_circuit_open = True
+            message = str(exc)
+        ledger.error(component, message, db_path)
+        summary.errors.append((component, message))
 
 
 def _search(
@@ -609,6 +684,85 @@ def _record_error(
     summary.errors.append((component, message))
 
 
+def _retry_after_seconds(value: Optional[str]) -> float:
+    if value is None:
+        return 1.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = datetime.strptime(
+                value,
+                "%a, %d %b %Y %H:%M:%S GMT",
+            ).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return 1.0
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _http_status(exc: Exception) -> Optional[int]:
+    status = getattr(exc, "status_code", None)
+    if status is None and isinstance(exc, HTTPError):
+        status = exc.code
+    return status if isinstance(status, int) else None
+
+
+def _is_gemini_transient_status(status: Optional[int]) -> bool:
+    return status in (403, 429) or (status is not None and status >= 500)
+
+
+def _request_gemini_with_retry(
+    gemini_url: str,
+    payload: dict,
+    request_json: Callable[..., dict],
+    sleep: Callable[[float], None],
+    reserve_retry: Callable[[], bool],
+) -> dict:
+    try:
+        return request_json(gemini_url, payload)
+    except Exception as first_error:
+        if not _is_gemini_transient_status(_http_status(first_error)):
+            raise
+        sleep(_retry_after_seconds(getattr(first_error, "retry_after", None)))
+        if not reserve_retry():
+            raise GeminiCircuitOpenError(
+                RuntimeError("Gemini no disponible"),
+                "tope diario Gemini alcanzado; reintento omitido",
+            ) from None
+        try:
+            return request_json(gemini_url, payload)
+        except Exception as second_error:
+            raise GeminiCircuitOpenError(second_error) from None
+
+
+def _url_rejection_reason(url: str) -> Optional[str]:
+    try:
+        parts = urlsplit(url)
+        hostname = (parts.hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return "URL inválida"
+    if parts.username is not None or parts.password is not None:
+        return "URL contiene usuario o credenciales en el host"
+    path = parts.path.casefold()
+    if (
+        hostname == "linkedin.com"
+        or hostname.endswith(".linkedin.com")
+    ) and re.search(r"(?:^|/)in(?:/|$)", path):
+        return "perfil de LinkedIn (/in/)"
+    if hostname == "instagram.com" or hostname.endswith(".instagram.com"):
+        if re.match(r"^/(?:p|reel|reels|tv)/", path):
+            return "post o reel de Instagram"
+    if hostname in ("facebook.com", "fb.com") or hostname.endswith(
+        (".facebook.com", ".fb.com")
+    ):
+        if re.search(
+            r"(?:^|/)(?:posts|permalink|photos|photo|reel|watch)(?:/|$)",
+            path,
+        ) or path.startswith(("/photo.php", "/story.php", "/permalink.php")):
+            return "post de Facebook"
+    return None
+
+
 def _proposal_previous_hashes(
     url: str,
     fallback: Optional[str],
@@ -630,8 +784,11 @@ def _revalidate_saved_opportunities(
     gemini_url: Optional[str],
     request_json: Callable[..., dict],
     summary: CollectionSummary,
+    sleep: Callable[[float], None],
 ) -> None:
     for opportunity in ledger.oportunidades_guardadas(db_path):
+        if summary.gemini_circuit_open:
+            break
         url = opportunity["url"]
         verdict = ledger.verificar_vigencia(
             url, max_age_days=max_age_days, db_path=db_path
@@ -640,6 +797,8 @@ def _revalidate_saved_opportunities(
             continue
         if ledger.propuestas_hechos_pendientes(url, db_path):
             continue
+        if gemini_url is None:
+            break
         if not _reserve_credit(db_path, daily_limit):
             _record_error(
                 summary,
@@ -686,6 +845,7 @@ def _revalidate_saved_opportunities(
                 gemini_call_limit,
                 request_json,
                 summary,
+                sleep,
             )
         except Exception as exc:
             _record_error(
@@ -767,7 +927,31 @@ def collect_report(
     except Exception as exc:
         _record_error(summary, "collector.gemini.connector", str(exc), db_path)
 
-    if revalidar:
+    if revalidar and gemini_url is None:
+        summary.revalidation_blocked_reason = (
+            "Gemini no está disponible; no se releen fuentes ni se reservan créditos Tavily"
+        )
+        _record_error(
+            summary,
+            "collector.tavily.revalidate",
+            summary.revalidation_blocked_reason,
+            db_path,
+        )
+    elif (
+        revalidar
+        and _gemini_calls_used_today(db_path) >= gemini_limit
+    ):
+        summary.revalidation_blocked_reason = (
+            "tope diario de llamadas Gemini alcanzado; no se releen fuentes "
+            "ni se reservan créditos Tavily"
+        )
+        _record_error(
+            summary,
+            "collector.tavily.revalidate",
+            summary.revalidation_blocked_reason,
+            db_path,
+        )
+    elif revalidar:
         _revalidate_saved_opportunities(
             db_path,
             daily_limit,
@@ -777,6 +961,7 @@ def collect_report(
             gemini_url,
             request_json,
             summary,
+            sleep,
         )
 
     known_hashes = {
@@ -817,6 +1002,16 @@ def collect_report(
                     if content is not None
                     else None
                 )
+                rejection_reason = _url_rejection_reason(url)
+                if rejection_reason is not None:
+                    summary.urls_discarded += 1
+                    _record_error(
+                        summary,
+                        "collector.url_filter",
+                        f"URL descartada: {rejection_reason}",
+                        db_path,
+                    )
+                    continue
                 normalized_url = ledger.normalizar_url(url)
                 previous_hash = known_hashes.get(normalized_url)
                 observation = ledger.registrar_observacion(
@@ -842,6 +1037,7 @@ def collect_report(
                             gemini_limit,
                             request_json,
                             summary,
+                            sleep,
                         )
                 elif observation == "nueva":
                     summary.new_items.append(item)
@@ -856,6 +1052,7 @@ def collect_report(
                             gemini_limit,
                             request_json,
                             summary,
+                            sleep,
                         )
                 else:
                     raise ValueError("Estado de observación desconocido")
@@ -901,7 +1098,7 @@ def collect(
     return summary.new_items
 
 
-def format_summary(summary: CollectionSummary) -> str:
+def format_summary(summary: CollectionSummary, verbose: bool = False) -> str:
     connector_status = "connected" if summary.connector_connected else "no conectado"
     lines = [
         "Resumen del colector Ledger",
@@ -926,6 +1123,7 @@ def format_summary(summary: CollectionSummary) -> str:
                 f"{summary.gemini_calls_used_today}/{summary.gemini_call_limit}"
             ),
             f"Errores registrados en esta ejecución: {len(summary.errors)}",
+            f"URLs descartadas: {summary.urls_discarded}",
             f"Acciones que requieren revisión: {len(summary.action_reviews)}",
             f"Oportunidades que requieren revisión: {len(summary.opportunity_reviews)}",
             f"Propuestas de hechos pendientes: {summary.fact_proposals_pending}",
@@ -940,9 +1138,15 @@ def format_summary(summary: CollectionSummary) -> str:
         ]
     )
     if summary.errors:
-        lines.extend(
-            f"- {component}: {message}" for component, message in summary.errors
-        )
+        error_counts = Counter(message for _, message in summary.errors)
+        first_components = {}
+        for component, message in summary.errors:
+            first_components.setdefault(message, component)
+        for message, count in error_counts.items():
+            if count > 1:
+                lines.append(f"- {message} x{count}")
+            else:
+                lines.append(f"- {first_components[message]}: {message}")
     for action in summary.action_reviews:
         lines.append(
             f"- Acción {action['action_id']} ({action['tipo']})"
@@ -953,10 +1157,20 @@ def format_summary(summary: CollectionSummary) -> str:
         lines.append(f"- {opportunity['titulo']}: {opportunity['url']}")
     for opportunity in summary.open_opportunities:
         lines.append(f"- Abierta y vigente: {opportunity['titulo']}: {opportunity['url']}")
-    for opportunity in summary.stale_opportunities:
+    stale_examples = (
+        summary.stale_opportunities
+        if verbose
+        else summary.stale_opportunities[:5]
+    )
+    for opportunity in stale_examples:
         lines.append(
             f"- Desactualizada: {opportunity['titulo']}: {opportunity['url']}"
             f" ({opportunity['motivo']})"
+        )
+    if not verbose and len(summary.stale_opportunities) > len(stale_examples):
+        lines.append(
+            f"- {len(summary.stale_opportunities) - len(stale_examples)} ejemplos adicionales; "
+            "usa --verbose para ver todas"
         )
     for opportunity in summary.closed_opportunities:
         lines.append(
@@ -1049,6 +1263,11 @@ def main(
         action="store_true",
         help="Releer fuentes desactualizadas si el presupuesto de Tavily alcanza.",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Muestra todas las oportunidades desactualizadas en el resumen.",
+    )
     review = parser.add_mutually_exclusive_group()
     review.add_argument(
         "--propuestas",
@@ -1107,7 +1326,7 @@ def main(
         print(f"Error al ejecutar el colector: {exc}", file=sys.stderr)
         return 1
 
-    print(format_summary(summary))
+    print(format_summary(summary, verbose=args.verbose))
     if not summary.connector_connected:
         return 1
     if (

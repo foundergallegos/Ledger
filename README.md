@@ -47,6 +47,8 @@ are appended separately and the logs reject updates/deletions. Gemini calls
 reserve usage before sending and are capped at 10 per UTC day by default; set
 `GEMINI_DAILY_CALL_LIMIT` to change the cap. New-source fact proposals also use
 Gemini and require human approval.
+`GEMINI_MODEL` selects the model and defaults to
+`models/gemini-2.5-flash-lite`.
 
 Expired facts are reported as `desactualizada` with exact age and limit. A
 past `fecha_limite` closes the opportunity. Actions passed an `oportunidad_id`
@@ -71,9 +73,19 @@ TAVILY_DAILY_CREDIT_LIMIT=15 python3 collector.py
 
 The command prints new results, omitted duplicates, today's credit use, and
 errors recorded during that run. It also separates fresh-open, stale, closed,
-and review-required opportunities. Add `--revalidar` to reread stale sources.
+and review-required opportunities. It shows up to five stale opportunities;
+pass `--verbose` to include all of them. Add `--revalidar` to reread stale sources.
+Revalidation requires a discovered Gemini connector before reserving Tavily
+credits. A repeated Gemini HTTP 403, 429, or 5xx response opens a per-run circuit
+after one retry; the retry honors `Retry-After`.
 It exits non-zero if Tavily is not connected or if every attempted search
 query fails.
+
+Test the Gemini connection with exactly one generation request:
+
+```sh
+python3 probar_gemini.py models/gemini-2.5-flash-lite
+```
 
 Human fact review commands are:
 
