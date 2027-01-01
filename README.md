@@ -29,3 +29,35 @@ Credentials never touch this repo. Tavily and Gemini are Fly Sprites connectors:
 ## Run it
 
 Inside a Sprite with the Tavily and Gemini connectors enabled:
+python3 -m unittest discover -s tests
+TAVILY_DAILY_CREDIT_LIMIT=15 python3 collector.py
+TAVILY_DAILY_CREDIT_LIMIT=15 python3 collector.py --revalidar
+python3 collector.py --propuestas
+python3 collector.py --aprobar ID
+python3 collector.py --rechazar ID --motivo "reason"
+
+
+Add `--verbose` to list every stale opportunity. Set `GEMINI_MODEL` to choose the model. To check the connector, run `python3 probar_gemini.py models/MODEL`.
+
+`--revalidar` is off by default because it spends credits.
+
+## Security model
+
+- Least privilege: credentials live in the connector gateway, not in code or `.env` files.
+- Web content is untrusted. It is sent to Gemini only as data, size-limited, and the output must match a strict schema.
+- Gemini output never changes a current fact without human approval.
+- Action payloads are never stored, only a SHA-256 hash and non-sensitive metadata.
+- Every decision, error and source change is logged with a timestamp.
+
+## Tested
+
+`python -m unittest discover -s tests` runs 37 tests covering deduplication, crash recovery, freshness rules, approvals, credit limits, the circuit breaker, URL filtering and the CLI. A second live run against Tavily returned 0 new results and 50 duplicates skipped.
+
+## Honest limits
+
+- Opportunities found in search results need review: pages can be generic lists, not specific programs.
+- Facts only get structured values after Gemini proposes them and a person approves.
+- Built in one week for a hackathon.
+
+## Built with
+Python, SQLite, Fly.io Sprites, Tavily, Google Gemini. Made by [@foundergallegos](https://github.com/foundergallegos).
